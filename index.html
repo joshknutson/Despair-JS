@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Despair-JS (Prototype)</title>
+  <style>
+    html,body { height:100%; margin:0; background:#ffffff; color:#000; font-family:system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", Arial; }
+    #game { width:640px; height:480px; margin:12px auto; image-rendering: pixelated; }
+    .hud { width:640px; margin:0 auto; display:flex; justify-content:space-between; align-items:center; font-weight:700; }
+    .instructions { font-size:12px; opacity:0.9 }
+  </style>
+</head>
+<body>
+  <div class="hud">
+    <div>Despair-JS Prototype</div>
+    <div id="score">Score: 0</div>
+  </div>
+  <div id="game"></div>
+  <div class="hud instructions">Left-click: Wind • Right-click / Space: Lightning • Catch in bucket for 2s to save</div>
+
+  <script src="https://cdn.jsdelivr.net/npm/phaser@3.60.0/dist/phaser.min.js"></script>
+  <script>
+    window.onload = () => {
+      const config = {
+        type: Phaser.AUTO,
+        parent: 'game',
+        width: 640,
+        height: 480,
+        backgroundColor: 0xffffff,
+        render: { pixelArt: true },
+        physics: {
+          default: 'matter',
+          matter: {
+            gravity: { y: 1.2 },
+            debug: false
+          }
+        },
+        scene: { preload, create, update }
+      };
+
+      const game = new Phaser.Game(config);
+
+      function preload() {
+        // generate multiple simple pixel-art soul variants (inspired, not reused)
+        this.add.graphics().fillStyle(0x000000).fillRect(0,0,1,1).generateTexture('px',1,1);
+        for (let v = 0; v < 4; v++) {
+          const size = 24;
+          const g = this.make.graphics({ x: 0, y: 0, add: false });
+          g.fillStyle(0x000000, 1);
+          // head
+          g.fillRect(8,2,8,8);
+          // body variation
+          if (v % 2 === 0) {
+            g.fillRect(6,10,12,10);
+            g.fillRect(4,20,4,2);
+            g.fillRect(16,20,4,2);
+          } else {
+            g.fillRect(7,10,10,12);
+            g.fillRect(5,22,6,2);
+          }
+          // small decoration to make distinct silhouettes
+          if (v === 1) g.fillRect(2,6,4,2);
+          if (v === 2) g.fillRect(18,6,4,2);
+          if (v === 3) { g.fillRect(10,0,4,2); g.fillRect(10,22,4,2); }
+          g.generateTexture('soul' + v, size, size);
+        }
+
+        // bucket texture (outline, stylized differently)
+        const b = this.make.graphics({ x: 0, y: 0, add: false });
+        b.lineStyle(2, 0x000000, 1);
+        b.strokeRoundedRect(0, 0, 64, 32, 4);
+        b.fillStyle(0xffffff, 1);
+        b.fillRoundedRect(1, 1, 62, 30, 4);
+        b.generateTexture('bucket', 64, 32);
+      }
+
+      function create() {
+        this.score = 0;
+        this.savedSet = new Set();
+
+        // world bounds
+        this.matter.world.setBounds(0,0,640,480);
+
+        // platforms (ledges)
+        const platforms = [
+          { x:160,y:300,w:200,h:12 },
+          { x:480,y:220,w:220,h:12 },
+          { x:320,y:140,w:160,h:12 }
+        ];
+        platforms.forEach(p=>{
+          const plat = this.matter.add.rectangle(p.x,p.y,p.w,p.h,{ isStatic:true, label:'platform' });
+          const gfx = this.add.graphics(); gfx.fillStyle(0x000000,1); gfx.fillRect(p.x-p.w/2,p.y-p.h/2,p.w,p.h);
+        });
+
+        // spikes (visual) + sensor
+        const spikeSensor = this.matter.add.rectangle(320,468,640,24,{ isStatic:true, isSensor:true, label:'spikes' });
+        const spikesG = this.add.graphics(); spikesG.fillStyle(0x000000,1);
+        for(let i=0;i<32;i++){ spikesG.fillTriangle(i*20,480, i*20+10,468, i*20+20,480); }
+
+        // bucket (sensor) attached to pointer
+        this.bucket = this.matter.add.image(320,400,'bucket',null,{ isSensor:true, isStatic:true });
+        this.bucket.setBody({ type: 'rectangle', width:64, height:32 });
+        this.bucket.body.label = 'bucket';
+
+        // soul list
+        this.souls = [];
+
+        // timers map for souls inside bucket
+        this.bucketTimers = new Map();
+
+        // audio: procedural effects using WebAudio
+        try { this.audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch(e){ this.audioCtx = null; }
+        const playImpact = (magnitude=0.5) => {
+          if(!this.audioCtx) return;
+          const ac = this.audioCtx;
+          const gain = ac.createGain(); gain.gain.value = Math.min(0.9, 0.06 + magnitude*0.12);
+          const osc = ac.createOscillator();
+          osc.type = 'sawtooth';
+          osc.frequency.value = 150 + (magnitude*700);
+          const env = ac.createGain(); env.gain.value = 0.0001;
+          osc.connect(env); env.connect(gain); gain.connect(ac.destination);
+          const now = ac.currentTime;
+          env.gain.cancelScheduledValues(now);
+          env.gain.setValueAtTime(0.0001, now);
+          env.gain.exponentialRampToValueAtTime(1.0, now + 0.01);
+          env.gain.exponentialRampToValueAtTime(0.001, now + 0.25 + magnitude*0.2);
+          osc.start(now); osc.stop(now + 0.3 + magnitude*0.3);
+        };
+
+        const playCrunch = (magnitude=0.5) => {
+          if(!this.audioCtx) return;
+          const ac = this.audioCtx;
+          const bufferSize = ac.sampleRate * 0.15;
+          const buffer = ac.createBuffer(1, bufferSize, ac.sampleRate);
+          const data = buffer.getChannelData(0);
+          for (let i = 0; i < bufferSize; i++) data[i] = (Math.random() * 2 - 1) * (0.25 * magnitude);
+          const src = ac.createBufferSource(); src.buffer = buffer;
+          const g = ac.createGain(); g.gain.value = 0.9;
+          src.connect(g); g.connect(ac.destination);
+          src.start();
+        };
+
+        // input
+        this.input.mouse.disableContextMenu();
+        this.windActive = false;
+        this.input.on('pointerdown', p=>{ if(p.leftButtonDown()) this.windActive = true; if(p.rightButtonDown()) doLightning.call(this,p); });
+        this.input.on('pointerup', p=>{ if(!p.leftButtonDown()) this.windActive = false; });
+        this.input.keyboard.on('keydown-SPACE', ()=> { const p=this.input.activePointer; doLightning.call(this,p); });
+
+        // collision handlers
+        this.matter.world.on('collisionstart', (ev)=>{
+          ev.pairs.forEach(pair=>{
+            const a = pair.bodyA, b = pair.bodyB;
+            // determine relative impact magnitude (approx)
+            let magnitude = 0.4;
+            try{
+              const va = a.velocity || {x:0,y:0}; const vb = b.velocity || {x:0,y:0};
+              const rvx = va.x - vb.x, rvy = va.y - vb.y; magnitude = Math.min(1.5, Math.sqrt(rvx*rvx + rvy*rvy));
+            }catch(e){ magnitude = 0.4; }
+
+            if((a.label==='bucket' && b.label==='soul') || (b.label==='bucket' && a.label==='soul')){
+              const soulBody = a.label==='soul'? a : b;
+              soulBody._bucketEnteredAt = Date.now();
+              this.bucketTimers.set(soulBody.id, soulBody);
+              playImpact(magnitude*0.6);
+            }
+            if((a.label==='spikes' && b.label==='soul') || (b.label==='spikes' && a.label==='soul')){
+              const soulBody = a.label==='soul'? a : b;
+              const go = soulBody.gameObject; if(go && !go._destroying){ go._destroying = true; go.destroy(); }
+              this.score -= 5; updateScore.call(this);
+              playCrunch(Math.min(1.0, magnitude*1.2));
+            }
+            // soul collisions with platforms or other souls
+            if((a.label==='platform' && b.label==='soul') || (b.label==='platform' && a.label==='soul') || (a.label==='soul' && b.label==='soul')){
+              playImpact(Math.min(1.0,magnitude));
+            }
+          });
+        });
+
+        this.matter.world.on('collisionend', (ev)=>{
+          ev.pairs.forEach(pair=>{
+            const a = pair.bodyA, b = pair.bodyB;
+            if((a.label==='bucket' && b.label==='soul') || (b.label==='bucket' && a.label==='soul')){
+              const soulBody = a.label==='soul'? a : b;
+              this.bucketTimers.delete(soulBody.id);
+              delete soulBody._bucketEnteredAt;
+            }
+          });
+        });
+
+        // spawn loop
+        this.spawnEvent = this.time.addEvent({ delay: 900, callback: spawnSoul, callbackScope:this, loop:true });
+
+        function spawnSoul(){
+          const x = Phaser.Math.Between(40,600);
+          const s = this.matter.add.image(x,-16,'soul');
+          s.setCircle(12);
+          s.setBounce(0.9);
+          s.setFrictionAir(0.02);
+          s.body.label = 'soul';
+          this.souls.push(s);
+        }
+
+        function doLightning(pointer){
+          const x = pointer.worldX, y = pointer.worldY;
+          const flash = this.add.rectangle(x,y,6,6,0x000000).setDepth(10);
+          this.time.delayedCall(120, ()=>flash.destroy());
+          // destroy souls in radius
+          const radius = 48;
+          this.souls.forEach(s=>{
+            if(!s || s._destroying) return;
+            const dx=s.x-x, dy=s.y-y; if(dx*dx+dy*dy <= radius*radius){ s._destroying=true; s.destroy(); }
+          });
+        }
+
+        function updateScore(){ document.getElementById('score').textContent = 'Score: ' + this.score; }
+
+      }
+
+      function update(time,delta){
+        // follow pointer with bucket
+        const p = this.input.activePointer;
+        this.bucket.setPosition(p.worldX, p.worldY);
+
+        // wind effect
+        if(this.windActive){
+          const px = p.worldX, py = p.worldY;
+          this.souls.forEach(s=>{
+            if(!s || s._destroying) return;
+            const dx = s.x-px, dy = s.y-py; const d = Math.max(8, Math.sqrt(dx*dx+dy*dy));
+            const force = 0.0012 * (60/d);
+            s.applyForce({ x: (dx/d)*force, y: (dy/d)*force });
+          });
+        }
+
+        // bucket timers: check if souls stayed inside for 2s
+        const now = Date.now();
+        this.bucketTimers.forEach(body=>{
+          if(body._bucketEnteredAt && (now - body._bucketEnteredAt) >= 2000){
+            const go = body.gameObject; if(go && !go._destroying){ go._destroying = true; go.destroy(); }
+            this.bucketTimers.delete(body.id);
+            this.score += 10; document.getElementById('score').textContent = 'Score: ' + this.score;
+          }
+        });
+
+        // clean souls array
+        this.souls = this.souls.filter(s=> s && !s._destroying);
+
+        // difficulty scaling: increase gravity and spawn rate with score
+        const grav = 1.2 + Math.min(2.5, Math.floor(this.score/50)*0.2);
+        this.matter.world.engine.world.gravity.y = grav;
+        if(this.spawnEvent){
+          const base = Math.max(300, 900 - Math.floor(this.score/10)*20);
+          if(this.spawnEvent.delay !== base) this.spawnEvent.reset({ delay: base, callback: this.spawnEvent.callback, callbackScope: this.spawnEvent.callbackScope, loop:true });
+        }
+      }
+    };
+  </script>
+</body>
+</html>
